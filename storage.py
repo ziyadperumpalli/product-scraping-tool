@@ -1,61 +1,108 @@
 import json
-import os
-from datetime import datetime
-from typing import Optional
+import psycopg
+from datetime import datetime, timezone
+
+
 from models import Product
 
-PRODUCTS_FILE = "products.json"
+DEFAULT_DATABASE_URL = "postgresql://postgres:admin@localhost:5432/scraper_db"
 
 
-def load_products(file_path: str = PRODUCTS_FILE) -> list[dict]:
-    """Load products from the JSON file."""
-    if not os.path.exists(file_path):
-        return []
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, IOError):
-        return []
+def get_connection():
+    return psycopg.connect(DEFAULT_DATABASE_URL)
 
 
-def save_products(products: list[Product], file_path: str = PRODUCTS_FILE, append: bool = False) -> int:
-    """Save products to a JSON file. Returns count saved."""
-    existing: list[dict] = load_products(file_path) if append else []
-
-    # Deduplicate by product name + price
-    seen = {(p["name"], p.get("price")) for p in existing}
-    new_products = []
-    for p in products:
-        key = (p.name, p.price)
-        if key not in seen:
-            seen.add(key)
-            new_products.append(p.model_dump())
-
-    all_products = existing + new_products
-
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(all_products, f, indent=2, ensure_ascii=False)
-
-    return len(new_products)
+def _normalize_scraped_at(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
-def clear_products(file_path: str = PRODUCTS_FILE) -> None:
-    """Clear all products from the JSON file."""
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump([], f)
-
-
-def get_stats(file_path: str = PRODUCTS_FILE) -> dict:
-    """Get storage stats."""
-    products = load_products(file_path)
-    last_updated = None
-    if os.path.exists(file_path):
-        mtime = os.path.getmtime(file_path)
-        last_updated = datetime.utcfromtimestamp(mtime).isoformat()
+def _row_to_product_dict(row: tuple) -> dict:
     return {
-        "total_products": len(products),
-        "file_path": file_path,
-        "last_updated": last_updated,
-        "file_size_kb": round(os.path.getsize(file_path) / 1024, 2) if os.path.exists(file_path) else 0,
+        "id": row[0],
+        "name": row[1],
+        "brand": row[2],
+        "category": row[3],
+        "price": row[4],
+        "mrp": row[5],
+        "unit": row[6],
+        "in_stock": row[7],
+        "image_url": row[8],
+        "scraped_at": row[9].isoformat(),
+    }
+
+
+def load_products() -> list[dict]:
+    """Load products from PostgreSQL."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, name, brand, category, price, mrp, unit, in_stock, image_url, scraped_at
+                FROM products_table
+                ORDER BY scraped_at DESC, name ASC
+                """
+            )
+            rows = cur.fetchall()
+    return [_row_to_product_dict(row) for row in rows]
+
+
+def save_products(products: list[Product]) -> int:
+    """Insert products into PostgreSQL. Returns number of newly inserted rows."""
+    
+    inserted = 0
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            for product in products:
+                payload = product.model_dump()
+                cur.execute(
+                    f"""
+                    INSERT INTO products_table
+                        (id, name, brand, category, price, mrp, unit, in_stock, image_url, scraped_at)
+                    VALUES
+                        (%(id)s, %(name)s, %(brand)s, %(category)s, %(price)s, %(mrp)s, %(unit)s, %(in_stock)s, %(image_url)s, %(scraped_at)s)
+                    ON CONFLICT (name, price) DO NOTHING
+                    """,
+                    {
+                        **payload,
+                        "scraped_at": _normalize_scraped_at(payload["scraped_at"]),
+                    },
+                )
+                inserted += cur.rowcount
+        conn.commit()
+    return inserted
+
+
+def clear_products() -> None:
+    """Delete all products from PostgreSQL."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE TABLE products_table")
+        conn.commit()
+
+
+def export_products_json() -> str:
+    """Return all products as a JSON string."""
+    return json.dumps(load_products(), indent=2, ensure_ascii=False)
+
+
+def get_stats() -> dict:
+    """Get PostgreSQL storage stats."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT COUNT(*), MAX(scraped_at)
+                FROM products_table
+                """
+            )
+            total_products, last_updated = cur.fetchone()
+
+    return {
+        "total_products": total_products,
+        "storage": "postgresql",
+        "table_name": "products_table",
+        "last_updated": last_updated.isoformat() if last_updated else None,
     }

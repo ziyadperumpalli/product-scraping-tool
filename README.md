@@ -1,153 +1,188 @@
-# 🛒 Blinkit Product Scraper API
+# Blinkit Product Scraper API
 
-A **FastAPI + Playwright** application that scrapes product data from [Blinkit](https://blinkit.com) and stores results in a local `products.json` file.
+A FastAPI + Playwright application that scrapes Blinkit category products and stores them in PostgreSQL.
 
-> ⚠️ **For educational/research purposes only.** Please respect Blinkit's [Terms of Service](https://blinkit.com/terms) and `robots.txt`.
 
----
 
-## 🚀 Quick Start
+## Project Structure
 
-### 1. Clone / navigate to project
-
-```bash
-cd /path/to/project
+```text
+.
+├── main.py
+├── models.py
+├── storage.py
+├── schema.sql
+├── requirements.txt
+└── scraper/
+    ├── __init__.py
+    └── blinkit.py
 ```
 
-### 2. Create virtual environment & install dependencies
+## Requirements
+
+- Python 3.10+
+- PostgreSQL running locally
+- Chromium installed through Playwright
+
+## Database Setup
+
+Create a PostgreSQL database named `scraper_db`, then apply the schema:
+
+```bash
+psql -U postgres -d scraper_db -f schema.sql
+```
+
+Current code uses this connection string inside `storage.py`:
+
+```text
+postgresql://postgres:admin@localhost:5432/scraper_db
+```
+
+If your local username, password, or database name is different, update `DEFAULT_DATABASE_URL` in [storage.py]
+
+## Installation
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate        # Linux/macOS
-# .venv\Scripts\activate         # Windows
-
+source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
 ```
 
-### 3. Start the server
+## Run The API
 
 ```bash
 uvicorn main:app --reload --port 8000
 ```
 
-Open **http://localhost:8000/docs** for the interactive Swagger UI.
+Open `http://localhost:8000/docs` to use Swagger UI.
 
----
+## API Endpoints
 
-## 📁 Project Structure
-
-```
-.
-├── main.py               # FastAPI application & all endpoints
-├── models.py             # Pydantic data models
-├── storage.py            # JSON file I/O with deduplication
-├── requirements.txt      # Python dependencies
-├── scraper/
-│   ├── __init__.py
-│   └── blinkit.py        # Playwright scraper (API interception + DOM fallback)
-└── products.json         # Auto-generated output file
-```
-
----
-
-## 🔌 API Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/` | API overview & endpoint index |
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | API info and endpoint list |
 | `GET` | `/health` | Health check |
-| `GET` | `/stats` | Storage stats (count, file size, last updated) |
-| `POST` | `/scrape` | **Trigger a scrape job** |
-| `GET` | `/scrape/status` | Check status of current/last scrape |
-| `GET` | `/products` | List scraped products (with filters) |
-| `GET` | `/products/download` | Download `products.json` |
-| `DELETE` | `/products` | Clear all stored products |
+| `GET` | `/stats` | Total stored products and last update time |
+| `POST` | `/scrape` | Run a scrape and save new products |
+| `GET` | `/scrape/status` | Current or last scrape status |
+| `GET` | `/products` | List products with filters |
+| `GET` | `/products/download` | Download all stored products as JSON |
+| `DELETE` | `/products` | Remove all stored products |
 
----
+## Scrape Request
 
-## 🔍 How to Scrape
+Use `POST /scrape` with this JSON body:
 
-### Scrape by search query
+```json
+{
+  "pincode": "673001",
+  "query": "Dairy, Bread & Eggs",
+  "headless": true
+}
+```
+
+### Request Fields
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `pincode` | string | Yes | Delivery PIN code used to set Blinkit location |
+| `query` | string | No | Category text to click on Blinkit; practically required with current scraper flow |
+| `headless` | boolean | No | Whether Playwright runs headless |
+
+Notes:
+- `query` is passed to `scrape_category(...)`, so it should be a visible Blinkit category name.
+- Although the API model allows `query` to be omitted, the current scraper implementation expects a category value.
+- There is no `max_products` field in the current API model.
+
+## Example Requests
+
+Start a scrape:
 
 ```bash
 curl -X POST http://localhost:8000/scrape \
   -H "Content-Type: application/json" \
   -d '{
-    "pincode": "110001",
-    "query": "milk",
-    "max_products": 50,
+    "pincode": "673001",
+    "query": "Dairy, Bread & Eggs",
     "headless": true
   }'
 ```
 
-**Parameters:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `pincode` | string | ✅ | Indian PIN code for delivery location (e.g. `110001` for Delhi) |
-| `query` | string | ❌ | Search keyword (`milk`, `bread`, `chips`) — scrapes homepage if omitted |
-| `max_products` | int | ❌ | Max products to collect (default: 50, max: 500) |
-| `headless` | bool | ❌ | Run browser headlessly (default: `true`) |
-
-### Filter products
+Fetch stored products:
 
 ```bash
-# Search by name
-GET /products?search=amul
-
-# Filter by category + price range
-GET /products?category=dairy&min_price=20&max_price=100
-
-# Only in-stock items, paginated
-GET /products?in_stock=true&limit=20&offset=0
+curl "http://localhost:8000/products?search=milk&in_stock=true&limit=20&offset=0"
 ```
 
----
+Download all products:
 
-## 📦 Output Format (`products.json`)
-
-```json
-[
-  {
-    "id": "12345",
-    "name": "Amul Full Cream Milk",
-    "brand": "Amul",
-    "category": "milk",
-    "price": 68.0,
-    "mrp": 72.0,
-    "unit": "1L",
-    "in_stock": true,
-    "image_url": "https://cdn.blinkit.com/...",
-    "scraped_at": "2026-04-09T06:30:00"
-  }
-]
+```bash
+curl -OJ http://localhost:8000/products/download
 ```
 
----
+Clear all products:
 
-## ⚙️ How It Works
+```bash
+curl -X DELETE http://localhost:8000/products
+```
 
-1. **Playwright** launches headless Chromium — bypasses Blinkit's 403 on direct HTTP requests
-2. Navigates to Blinkit and sets the delivery location using the provided PIN code
-3. **API Interception** (primary): Intercepts Blinkit's internal JSON API responses (`/v1/layout/search`, `/v1/layout/listing_widgets`, `/v1/layout/feed`) directly — fast and reliable
-4. **DOM Fallback**: If API interception yields no data, falls back to scraping the rendered HTML
-5. Products are **deduplicated** by name+price and saved to `products.json`
+## Product Fields
 
----
+Stored product objects include:
 
-## 🛠️ Tech Stack
+- `id`
+- `name`
+- `brand`
+- `category`
+- `price`
+- `mrp`
+- `unit`
+- `in_stock`
+- `image_url`
+- `scraped_at`
 
-- **[FastAPI](https://fastapi.tiangolo.com/)** — REST API framework
-- **[Playwright](https://playwright.dev/python/)** — Headless browser automation
-- **[Pydantic](https://docs.pydantic.dev/)** — Data validation
-- **[Uvicorn](https://www.uvicorn.org/)** — ASGI server
+## How Scraping Works
 
----
+1. Playwright opens Blinkit in Chromium.
+2. The scraper enters the requested PIN code.
+3. It clicks the category matching `query`.
+4. It walks sidebar subcategories and triggers product API calls by scrolling.
+5. Product payloads are collected from intercepted Blinkit API responses.
+6. Results are deduplicated and inserted into PostgreSQL with `ON CONFLICT (name, price) DO NOTHING`.
 
-## 📝 Notes
+## Filtering Products
 
-- A valid **Indian PIN code** is required. Blinkit is hyperlocal — products vary by area.
-- If you're on a VPN or outside India, product availability may be limited.
-- The scraper respects rate limits with randomized delays between scroll events.
-- Run `GET /products/download` to get the `products.json` file directly via HTTP.
+`GET /products` supports these query parameters:
+
+- `search`
+- `category`
+- `brand`
+- `in_stock`
+- `min_price`
+- `max_price`
+- `limit`
+- `offset`
+
+Example:
+
+```text
+/products?category=dairy&brand=amul&min_price=20&max_price=120&in_stock=true
+```
+
+## Schema Notes
+
+The database table is `products_table` and includes a uniqueness constraint on:
+
+```text
+(name, price)
+```
+
+Schema source: [schema.sql](/home/ziyad/Desktop/rexp/new/schema.sql:1)
+
+## Important Notes
+
+- The app currently uses a hardcoded database URL from `storage.py`.
+- `GET /stats` returns PostgreSQL stats, not file-based storage details.
+- `POST /scrape` is implemented as a direct request/response flow, even though the app also tracks scrape state in memory.
+- Successful inserts count only newly added rows; duplicates are skipped by PostgreSQL.

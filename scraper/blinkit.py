@@ -9,9 +9,6 @@ Strategy:
 """
 
 import asyncio
-import json
-import random
-import re
 import logging
 from typing import Optional
 from playwright.async_api import async_playwright, Page, Response, BrowserContext
@@ -73,20 +70,17 @@ def _extract_products_from_payload(payload: dict, category: str = "") -> list[di
 
 class BlinkitScraper:
     BLINKIT_URL = "https://blinkit.com"
-    BLINKIT_SEARCH_URL = "https://blinkit.com/s/?q={query}"
 
     # Internal API paths to intercept
     API_PATTERNS = [
-        "/v1/layout/search",
         "/v1/layout/listing_widgets",
         "/v1/layout/feed",
-        "/v2/listing_widgets",
+        "/v2/listing_widgets"
     ]
 
     def __init__(self, pincode: str, headless: bool = True, max_products: int = 50):
         self.pincode = pincode
         self.headless = headless
-        self.max_products = max_products
         self._intercepted_products: list[dict] = []
         self._location_set = False
 
@@ -97,6 +91,7 @@ class BlinkitScraper:
     async def _handle_response(self, response: Response, category: str = "") -> None:
         """Intercept API responses and extract product data."""
         url = response.url
+        
         if not any(pat in url for pat in self.API_PATTERNS):
             return
         if response.status != 200:
@@ -120,146 +115,53 @@ class BlinkitScraper:
     # ------------------------------------------------------------------
 
     async def _set_pincode(self, page: Page) -> bool:
-        """Attempt to set the delivery pincode on Blinkit."""
         try:
-            # Wait for page to load
-            await page.wait_for_load_state("networkidle", timeout=15000)
+            await page.wait_for_load_state("domcontentloaded", timeout=15000)
 
-            # Check if location modal is present
-            selectors_to_try = [
-                'input[placeholder*="pincode" i]',
-                'input[placeholder*="pin" i]',
-                'input[placeholder*="location" i]',
-                'input[type="text"]',
-            ]
+            # Step 1: Find input box
+            input_box = page.locator("input[type='text']").first
 
-            pincode_input = None
-            for selector in selectors_to_try:
-                try:
-                    el = page.locator(selector).first
-                    if await el.is_visible(timeout=2000):
-                        pincode_input = el
-                        break
-                except Exception:
-                    continue
+            await input_box.wait_for(state="visible", timeout=5000)
 
-            if pincode_input:
-                await pincode_input.click()
-                await asyncio.sleep(0.5)
-                await pincode_input.type(self.pincode, delay=80)
-                await asyncio.sleep(1)
+            await input_box.click()
+            await input_box.fill("")
+            await input_box.type(self.pincode, delay=100)
 
-                # Try pressing Enter or clicking the first suggestion
-                await page.keyboard.press("Enter")
-                await asyncio.sleep(2)
+            # Step 2: Wait for suggestions list to appear
+            await asyncio.sleep(2)
 
-                logger.info(f"PIN code {self.pincode} entered")
-                self._location_set = True
-                return True
+            # Find visible rows containing pincode text
+            options = page.locator(f"text={self.pincode}")
 
-            # Try clicking "Select manually" in modal
-            for text in ["Select manually", "Enter manually", "Change"]:
-                try:
-                    btn = page.get_by_text(text, exact=False).first
-                    if await btn.is_visible(timeout=1500):
-                        await btn.click()
-                        await asyncio.sleep(1)
-                        # Retry with input
-                        return await self._set_pincode(page)
-                except Exception:
-                    continue
+            count = await options.count()
 
-            logger.warning("Could not find PIN code input — proceeding without location")
-            return False
+            if count == 0:
+                raise Exception("No location suggestions found")
+
+            # Click first visible suggestion
+            for i in range(count):
+                row = options.nth(i)
+
+                if await row.is_visible():
+                    await row.scroll_into_view_if_needed()
+                    await row.click(force=True)
+                    await asyncio.sleep(2)
+                    return True
+
+            raise Exception("Visible suggestion not found")
 
         except Exception as e:
-            logger.warning(f"Error setting pincode: {e}")
+            logger.warning(f"Pincode set failed: {e}")
             return False
 
-    # ------------------------------------------------------------------
-    # DOM fallback scraping
-    # ------------------------------------------------------------------
-
-    async def _scrape_dom(self, page: Page, category: str) -> list[dict]:
-        """Fallback: extract products from rendered DOM."""
-        products = []
-        try:
-            await page.wait_for_load_state("networkidle", timeout=10000)
-
-            # Scroll to trigger lazy loading
-            for _ in range(3):
-                await page.evaluate("window.scrollBy(0, window.innerHeight)")
-                await asyncio.sleep(1)
-
-            # Try various product card selectors used by Blinkit
-            card_selectors = [
-                '[data-testid="product-card"]',
-                '.product-card',
-                '.ProductCard',
-                '[class*="product-card"]',
-                '[class*="ProductCard"]',
-                'div[class*="plp-product"]',
-            ]
-
-            cards = []
-            for sel in card_selectors:
-                cards = await page.query_selector_all(sel)
-                if cards:
-                    logger.info(f"DOM fallback: found {len(cards)} cards with selector '{sel}'")
-                    break
-
-            for card in cards[:self.max_products]:
-                try:
-                    name = await card.eval_on_selector_all(
-                        '[class*="name"], [class*="Name"], h3, h4',
-                        "els => els[0]?.innerText?.trim() || ''"
-                    )
-                    price_text = await card.eval_on_selector_all(
-                        '[class*="price"], [class*="Price"]',
-                        "els => els[0]?.innerText?.trim() || ''"
-                    )
-                    img_src = await card.eval_on_selector_all(
-                        'img',
-                        "els => els[0]?.src || ''"
-                    )
-                    price = _parse_price(re.sub(r"[^\d.]", "", price_text) if price_text else None)
-
-                    if name:
-                        products.append({
-                            "id": "",
-                            "name": name,
-                            "brand": "",
-                            "category": category,
-                            "price": price,
-                            "mrp": None,
-                            "unit": "",
-                            "in_stock": True,
-                            "image_url": img_src,
-                        })
-                except Exception:
-                    continue
-
-        except Exception as e:
-            logger.warning(f"DOM scraping error: {e}")
-
-        return products
 
     # ------------------------------------------------------------------
     # Public scrape methods
     # ------------------------------------------------------------------
 
-    async def scrape_search(self, query: str) -> list[dict]:
-        """Scrape products by search query."""
-        url = self.BLINKIT_SEARCH_URL.format(query=query)
-        return await self._run_scrape(url, category=query)
-
-    async def scrape_category(self, category_url: str, category_name: str) -> list[dict]:
+    async def scrape_category(self,category:str):
         """Scrape products from a category page."""
-        return await self._run_scrape(category_url, category=category_name)
-
-    async def scrape_homepage(self) -> list[dict]:
-        """Scrape featured products from the homepage."""
-        return await self._run_scrape(self.BLINKIT_URL, category="homepage")
+        return await self._run_scrape(self.BLINKIT_URL,category)
 
     async def _run_scrape(self, url: str, category: str) -> list[dict]:
         """Core scrape routine: launch browser, set location, intercept API."""
@@ -300,63 +202,63 @@ class BlinkitScraper:
 
                 # Step 2: Set delivery pincode
                 await self._set_pincode(page)
+                await asyncio.sleep(3)
+
+                # Scroll to bottom where categories exist
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                 await asyncio.sleep(2)
 
-                # Step 3: Navigate to target URL (if different from homepage)
-                if url != self.BLINKIT_URL:
-                    logger.info(f"Navigating to: {url}")
-                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                    await asyncio.sleep(random.uniform(2, 4))
+                # Click on the category
+                await page.locator("a").filter(has_text=category).click()
+                
+                # Wait for side bar load
+                await asyncio.sleep(6)
 
-                # Step 4: Scroll to trigger lazy-loaded content + more API calls
-                for scroll_n in range(5):
-                    await page.evaluate("window.scrollBy(0, window.innerHeight * 1.5)")
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                # Get all visible sidebar items
+                sidebar = page.locator("div[class*='NavContainer']")
+                subcategories = sidebar.locator("[id^='category_']")
+                count = await subcategories.count()
+
+                logger.info(f"Found {count} subcategories")
+                for i in range(count):
+                    try:
+                        # Re-fetch every time (VERY IMPORTANT)
+                        sidebar = page.locator("div[class*='NavContainer']")
+                        subcategories = sidebar.locator("[id^='category_']")
+
+                        subcat = subcategories.nth(i)
+
+                        name = await subcat.inner_text()
+                        logger.info(f"Clicking: {name}")
+
+                        await subcat.scroll_into_view_if_needed()
+                        await subcat.click(force=True)
+
+                        await asyncio.sleep(3)
+
+                        # Scroll for API calls
+                        for _ in range(6):
+                            await page.evaluate("window.scrollBy(0, window.innerHeight)")
+                            await asyncio.sleep(1.5)
+
+                    except Exception as e:
+                        logger.error(f"Error: {e}")
+
+                if self._intercepted_products:
+                    logger.info(f"API interception yielded {len(self._intercepted_products)} raw products")
+                    # Deduplicate
+                    seen = set()
+                    unique = []
+                    for p in self._intercepted_products:
+                        key = str(p["name"]).strip()
+                        if key and key not in seen:
+                            seen.add(key)
+                            unique.append(p)
+                    return unique
+
 
                 # Step 5: Wait for intercepted data
-                await asyncio.sleep(2)
-
             except Exception as e:
                 logger.error(f"Scraping error for {url}: {e}")
             finally:
                 await browser.close()
-
-        # If API interception yielded data, use it; else try DOM
-        if self._intercepted_products:
-            logger.info(f"API interception yielded {len(self._intercepted_products)} raw products")
-            # Deduplicate
-            seen = set()
-            unique = []
-            for p in self._intercepted_products:
-                key = str(p["name"]).strip()
-                if key and key not in seen:
-                    seen.add(key)
-                    unique.append(p)
-            return unique[: self.max_products]
-
-        logger.warning("API interception yielded 0 products — falling back to DOM scraping")
-        # DOM fallback requires a fresh browser session
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=self.headless,
-                                               args=["--no-sandbox", "--disable-dev-shm-usage"])
-            context = await browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                )
-            )
-            page = await context.new_page()
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                await asyncio.sleep(2)
-                await self._set_pincode(page)
-                await asyncio.sleep(2)
-                dom_products = await self._scrape_dom(page, category)
-            except Exception as e:
-                logger.error(f"DOM fallback error: {e}")
-                dom_products = []
-            finally:
-                await browser.close()
-
-        return dom_products[: self.max_products]

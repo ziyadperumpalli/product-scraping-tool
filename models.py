@@ -17,9 +17,8 @@ class Product(BaseModel):
 
 
 class ScrapeRequest(BaseModel):
-    pincode: str = Field(..., description="Indian PIN code for delivery location, e.g. 110001")
+    pincode: str = Field(673001, description="Indian PIN code for delivery location, e.g. 673001(Kozhikode)")
     query: Optional[str] = Field(None, description="Search query, e.g. 'milk', 'bread'")
-    max_products: int = Field(50, description="Maximum number of products to scrape", ge=1, le=500)
     headless: bool = Field(True, description="Run browser in headless mode")
 
 
@@ -27,7 +26,7 @@ class ScrapeResponse(BaseModel):
     status: str
     message: str
     products_count: int = 0
-    file_path: str = "products.json"
+    storage: str = "postgresql"
     duration_seconds: Optional[float] = None
 
 

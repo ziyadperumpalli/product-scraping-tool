@@ -2,18 +2,23 @@
 Blinkit Product Scraper — FastAPI Application
 """
 
-import asyncio
 import logging
 import time
 from datetime import datetime
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import Response
 
 from models import Product, ScrapeRequest, ScrapeResponse, ProductsResponse
-from storage import load_products, save_products, clear_products, get_stats
+from storage import (
+    clear_products,
+    export_products_json,
+    get_stats,
+    load_products,
+    save_products,
+)
 from scraper.blinkit import BlinkitScraper
 
 # ---------------------------------------------------------------------------
@@ -33,7 +38,7 @@ app = FastAPI(
     title="Blinkit Product Scraper API",
     description=(
         "A FastAPI-powered scraper that extracts product data from Blinkit "
-        "using Playwright (headless Chromium). Products are stored in a local JSON file.\n\n"
+        "using Playwright (headless Chromium). Products are stored in a PostgreSQL database.\n\n"
         "⚠️ **For educational/research use only.** Respect Blinkit's Terms of Service."
     ),
     version="1.0.0",
@@ -63,42 +68,6 @@ _scrape_state: dict = {
     "last_count": 0,
 }
 
-
-# ---------------------------------------------------------------------------
-# Background scrape task
-# ---------------------------------------------------------------------------
-
-async def _run_scrape_task(req: ScrapeRequest) -> None:
-    global _scrape_state
-    _scrape_state["running"] = True
-    _scrape_state["started_at"] = datetime.utcnow().isoformat()
-    _scrape_state["error"] = None
-
-    try:
-        scraper = BlinkitScraper(
-            pincode=req.pincode,
-            headless=req.headless,
-            max_products=req.max_products,
-        )
-
-        if req.query:
-            raw_products = await scraper.scrape_search(req.query)
-        else:
-            raw_products = await scraper.scrape_homepage()
-
-        products = [Product(**p) for p in raw_products]
-        count = save_products(products, append=True)
-        _scrape_state["last_count"] = count
-        logger.info(f"Scrape complete: {count} new products saved.")
-
-    except Exception as e:
-        _scrape_state["error"] = str(e)
-        logger.error(f"Scrape task failed: {e}")
-    finally:
-        _scrape_state["running"] = False
-        _scrape_state["finished_at"] = datetime.utcnow().isoformat()
-
-
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -114,7 +83,7 @@ async def root():
             "scrape_products": "POST /scrape",
             "list_products": "GET /products",
             "scrape_status": "GET /scrape/status",
-            "download_json": "GET /products/download",
+            "download_export": "GET /products/download",
             "clear_products": "DELETE /products",
             "health": "GET /health",
             "stats": "GET /stats",
@@ -135,13 +104,12 @@ async def stats():
 
 
 @app.post("/scrape", response_model=ScrapeResponse, tags=["Scraper"])
-async def scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
+async def scrape(req: ScrapeRequest):
     """
     Trigger a product scraping job.
 
-    - **pincode**: Indian pincode for delivery location (required), e.g. `110001` (Delhi)
-    - **query**: Search keyword, e.g. `milk`, `bread`, `chips` (optional — scrapes homepage if omitted)
-    - **max_products**: Cap on products to scrape (default 50, max 500)
+    - **pincode**: Indian pincode for delivery location (required), e.g. `673001` (Kozhikode)
+    - **query**: Product search keyword or category name, e.g. `milk`, `bread`, `chips`, `fruits`, `vegetables` (optional — scrapes homepage if omitted)
     - **headless**: Run browser headless (default true)
 
     The scrape runs **asynchronously** in the background. Poll `/scrape/status` to track progress.
@@ -158,21 +126,18 @@ async def scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
     try:
         scraper = BlinkitScraper(
             pincode=req.pincode,
-            headless=req.headless,
-            max_products=req.max_products,
+            headless=req.headless
         )
 
         _scrape_state["running"] = True
         _scrape_state["started_at"] = datetime.utcnow().isoformat()
         _scrape_state["error"] = None
 
-        if req.query:
-            raw_products = await scraper.scrape_search(req.query)
-        else:
-            raw_products = await scraper.scrape_homepage()
+
+        raw_products = await scraper.scrape_category(req.query)
 
         products = [Product(**p) for p in raw_products]
-        new_count = save_products(products, append=True)
+        new_count = save_products(products)
         total = get_stats()["total_products"]
         duration = round(time.time() - start, 2)
 
@@ -184,7 +149,7 @@ async def scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
             status="completed",
             message=f"Scraped {len(products)} products ({new_count} new). Total stored: {total}.",
             products_count=new_count,
-            file_path="products.json",
+            storage="postgresql",
             duration_seconds=duration,
         )
 
@@ -247,22 +212,22 @@ async def get_products(
 
 @app.get("/products/download", tags=["Products"])
 async def download_products():
-    """Download the raw products.json file."""
-    import os
-    if not os.path.exists("products.json"):
-        raise HTTPException(status_code=404, detail="products.json not found. Run /scrape first.")
-    return FileResponse(
-        "products.json",
+    """Download all stored products as a JSON export from PostgreSQL."""
+    products_json = export_products_json()
+    if products_json == "[]":
+        raise HTTPException(status_code=404, detail="No products found in PostgreSQL. Run /scrape first.")
+    return Response(
+        content=products_json,
         media_type="application/json",
-        filename="blinkit_products.json",
+        headers={"Content-Disposition": 'attachment; filename="blinkit_products.json"'},
     )
 
 
 @app.delete("/products", tags=["Products"])
 async def delete_products():
-    """Clear all stored products from products.json."""
+    """Clear all stored products from PostgreSQL."""
     clear_products()
-    return {"status": "cleared", "message": "All products have been deleted from products.json"}
+    return {"status": "cleared", "message": "All products have been deleted from PostgreSQL"}
 
 
 # ---------------------------------------------------------------------------
